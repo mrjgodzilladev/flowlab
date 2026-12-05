@@ -7,8 +7,8 @@ export const labels = {
 export type Kind = keyof typeof labels
 export type Block = { id: string; type: Kind; config: unknown; x: number; y: number }
 export type Link = { source: string; target: string; port: string }
-export type Workflow = { id: string; name: string; description: string; schema: number; revision: number; nodes: Block[]; edges: Link[] }
-export type Run = { id: string; state: string; created: string; version: Workflow }
+export type Workflow = { id: string; name: string; description: string; archived?: boolean; schema: number; revision: number; nodes: Block[]; edges: Link[] }
+export type Run = { debug?: boolean; id: string; state: string; created: string; started?: string; finished?: string; version: Workflow }
 export type RunEvent = { sequence: number; run: string; node?: string; state: string; time: string }
 export type Result = { node: string; state: string; input?: unknown; output?: unknown; started: string; duration: number; queueDelay?: number; error?: string; log?: string; port?: string }
 export type Issue = { node?: string; message: string; warning: boolean }
@@ -30,9 +30,10 @@ export function appendEvent(events: readonly RunEvent[], event: RunEvent): reado
   return [...events,event].sort((a,b)=>a.sequence-b.sequence).slice(-400)
 }
 export const status: Record<string,string> = {
-  pending:'Pendente',ready:'Pronto',running:'Executando',completed:'Concluído',
+  pending:'Pendente',paused:'Pausado',ready:'Pronto',running:'Executando',completed:'Concluído',
   failed:'Falhou',skipped:'Ignorado',cancelled:'Cancelado',expired:'Expirado',interrupted:'Interrompido',
 }
+export const isActive=(state?:string)=>state==='pending'||state==='running'||state==='paused'
 let csrf = ''
 export async function request<T>(path:string, method = 'GET', body?:unknown, rawJSON = false): Promise<T> {
   const response = await fetch('/api'+path,{

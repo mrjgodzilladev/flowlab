@@ -72,6 +72,8 @@ type flushRecorder struct {
 	stop func()
 }
 
+func (r flushRecorder) SetWriteDeadline(time.Time) error { return nil }
+
 func (r flushRecorder) Flush() {
 	r.ResponseRecorder.Flush()
 	r.stop()

@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -29,8 +30,8 @@ func Compile(workflow domain.Workflow) (Plan, []Issue) {
 	var issues []Issue
 	add := func(node, message string) { issues = append(issues, Issue{Node: node, Message: message}) }
 	p := Plan{Nodes: map[string]domain.Node{}, Incoming: map[string][]domain.Edge{}, Outgoing: map[string][]domain.Edge{}}
-	if len(workflow.Nodes) > 100 || len(workflow.Edges) > 200 {
-		add("", "Limite de 100 blocos e 200 conexões")
+	if len(workflow.Nodes) > domain.MaxNodes || len(workflow.Edges) > domain.MaxEdges {
+		add("", fmt.Sprintf("Limite de %d blocos e %d conexões", domain.MaxNodes, domain.MaxEdges))
 		return p, issues
 	}
 	if workflow.Schema != 1 || strings.TrimSpace(workflow.Name) == "" || len(workflow.Name) > 160 || len(workflow.Description) > 4096 {

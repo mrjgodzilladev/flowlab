@@ -5,12 +5,18 @@ import (
 	"time"
 )
 
-const MaxPayload = 256 << 10
+const (
+	MaxPayload = 256 << 10
+	MaxRunData = 8 << 20
+	MaxNodes   = 200
+	MaxEdges   = 500
+)
 
 type Workflow struct {
 	ID          string    `json:"id"`
 	Name        string    `json:"name"`
 	Description string    `json:"description"`
+	Archived    bool      `json:"archived,omitempty"`
 	Schema      int       `json:"schema"`
 	Revision    int       `json:"revision"`
 	Created     time.Time `json:"created"`
@@ -43,10 +49,13 @@ type Edge struct {
 }
 
 type Run struct {
-	ID      string          `json:"id"`
-	Version WorkflowVersion `json:"version"`
-	State   string          `json:"state"`
-	Created time.Time       `json:"created"`
+	Started  *time.Time      `json:"started,omitempty"`
+	Finished *time.Time      `json:"finished,omitempty"`
+	Debug    bool            `json:"debug,omitempty"`
+	ID       string          `json:"id"`
+	Version  WorkflowVersion `json:"version"`
+	State    string          `json:"state"`
+	Created  time.Time       `json:"created"`
 }
 
 type NodeExecution struct {
@@ -68,4 +77,8 @@ type ExecutionEvent struct {
 	Node     string    `json:"node,omitempty"`
 	State    string    `json:"state"`
 	Time     time.Time `json:"time"`
+}
+
+func Active(state string) bool {
+	return state == "pending" || state == "running" || state == "paused"
 }

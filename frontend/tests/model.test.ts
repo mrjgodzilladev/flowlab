@@ -13,7 +13,10 @@ test('events are ordered and deduplicated after reconnecting',()=>{
 })
 
 test('templates generate isolated drafts with valid references',()=>{
-  equal(templates.length,5)
+  deepEqual(templates.map(template=>template.name),[
+    'Triagem de pedidos','Validação de formulário','Normalização de webhook',
+    'Catálogo ativo','Processamento paralelo','Conferência de pedidos',
+  ])
   for(const template of templates){
     const first=template.create()
     const second=template.create()

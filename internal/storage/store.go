@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
+	"sync"
 	"time"
 
 	"flowlab/internal/domain"
@@ -12,7 +14,15 @@ import (
 
 var Conflict = errors.New("revisão desatualizada")
 
-type Store struct{ *sql.DB }
+type Store struct {
+	*sql.DB
+	streams *streamPins
+}
+
+type streamPins struct {
+	mu   sync.Mutex
+	runs map[string]int
+}
 
 func Open(path string) (Store, error) {
 	db, err := sql.Open("sqlite", path)
@@ -38,7 +48,7 @@ func Open(path string) (Store, error) {
 	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return Store{}, err
 	}
-	if version > 1 {
+	if version > 2 {
 		return Store{}, errors.New("versão do banco não suportada")
 	}
 	if version == 0 {
@@ -55,44 +65,108 @@ func Open(path string) (Store, error) {
 			return Store{}, err
 		}
 	}
-	if _, err = tx.Exec("INSERT INTO events(run,node,state,at) SELECT id,'','interrupted',? FROM runs WHERE state IN ('pending','running')", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+	if version < 2 {
+		_, err = tx.Exec(`
+			ALTER TABLE runs ADD COLUMN debug INTEGER NOT NULL DEFAULT 0 CHECK(debug IN (0,1));
+			CREATE TABLE webhooks(
+				workflow TEXT PRIMARY KEY REFERENCES workflows(id) ON DELETE CASCADE,
+				digest BLOB NOT NULL CHECK(length(digest)=32),
+				snapshot BLOB NOT NULL
+			);
+			CREATE TABLE workflow_revisions(
+				workflow TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+				revision INTEGER NOT NULL,
+				body BLOB NOT NULL,
+				PRIMARY KEY(workflow,revision)
+			);
+			INSERT INTO workflow_revisions SELECT id,revision,body FROM workflows;
+			INSERT OR IGNORE INTO workflow_revisions
+				SELECT workflow, json_extract(snapshot,'$.revision'), snapshot
+				FROM runs WHERE workflow IN (SELECT id FROM workflows)
+				AND json_extract(snapshot,'$.revision') > 0 ORDER BY created DESC, id DESC;
+			PRAGMA user_version=2;
+		`)
+		if err != nil {
+			return Store{}, err
+		}
+	}
+	if _, err = tx.Exec("INSERT INTO events(run,node,state,at) SELECT id,'','interrupted',? FROM runs WHERE state IN ('pending','running','paused')", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return Store{}, err
 	}
-	if _, err = tx.Exec("UPDATE runs SET state='interrupted' WHERE state IN ('pending','running')"); err != nil {
+	if _, err = tx.Exec("UPDATE runs SET state='interrupted' WHERE state IN ('pending','running','paused')"); err != nil {
 		return Store{}, err
 	}
 	if err = tx.Commit(); err != nil {
 		return Store{}, err
 	}
 	ok = true
-	return Store{db}, nil
+	return Store{DB: db, streams: &streamPins{runs: make(map[string]int)}}, nil
 }
 
+const revisionRetention = 30
+
 func (s Store) Save(workflow *domain.Workflow) error {
-	previous := workflow.Revision
+	next := *workflow
+	previous := next.Revision
 	now := time.Now().UTC()
-	workflow.Updated = now
+	next.Updated = now
 	if previous == 0 {
-		workflow.Created = now
+		next.Created = now
 	}
-	workflow.Revision++
-	body, err := json.Marshal(workflow)
+	next.Revision++
+	body, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
-	if previous == 0 {
-		_, err = s.Exec("INSERT INTO workflows VALUES(?,?,?)", workflow.ID, workflow.Revision, body)
-		return err
-	}
-	result, err := s.Exec("UPDATE workflows SET revision=?,body=? WHERE id=? AND revision=?", workflow.Revision, body, workflow.ID, previous)
+
+	tx, err := s.Begin()
 	if err != nil {
 		return err
 	}
-	count, err := result.RowsAffected()
-	if err == nil && count == 0 {
-		return Conflict
+	defer tx.Rollback()
+	if previous == 0 {
+		_, err = tx.Exec("INSERT INTO workflows VALUES(?,?,?)", next.ID, next.Revision, body)
+	} else {
+		var result sql.Result
+		result, err = tx.Exec("UPDATE workflows SET revision=?,body=? WHERE id=? AND revision=?", next.Revision, body, next.ID, previous)
+		if err == nil {
+			var count int64
+			count, err = result.RowsAffected()
+			if err == nil && count == 0 {
+				return Conflict
+			}
+		}
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec("INSERT INTO workflow_revisions VALUES(?,?,?)", next.ID, next.Revision, body); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`
+		DELETE FROM workflow_revisions WHERE workflow=? AND revision IN (
+			SELECT revision FROM workflow_revisions WHERE workflow=? ORDER BY revision DESC LIMIT -1 OFFSET ?
+		)`, next.ID, next.ID, revisionRetention); err != nil {
+		return err
+	}
+	if next.Archived {
+		if _, err = tx.Exec("DELETE FROM webhooks WHERE workflow=?", next.ID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	*workflow = next
+	return nil
+}
+
+func (s Store) Revisions(id string) ([]domain.Workflow, error) {
+	rows, err := s.Query("SELECT body FROM workflow_revisions WHERE workflow=? ORDER BY revision DESC LIMIT ?", id, revisionRetention)
+	if err != nil {
+		return nil, err
+	}
+	return readJSONRows[domain.Workflow](rows)
 }
 
 func (s Store) Workflow(id string) (workflow domain.Workflow, err error) {
@@ -134,7 +208,7 @@ func (s Store) AddRun(run domain.Run) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.Exec("INSERT INTO runs VALUES(?,?,?,?,?)", run.ID, run.Version.ID, run.State, body, run.Created.UTC().Format(time.RFC3339Nano))
+	_, err = s.Exec("INSERT INTO runs(id,workflow,state,snapshot,created,debug) VALUES(?,?,?,?,?,?)", run.ID, run.Version.ID, run.State, body, run.Created.UTC().Format(time.RFC3339Nano), run.Debug)
 	return err
 }
 
@@ -146,8 +220,21 @@ func (s Store) Event(run, state string, execution *domain.NodeExecution) error {
 	defer tx.Rollback()
 	var node string
 	if execution == nil {
-		if _, err = tx.Exec("UPDATE runs SET state=? WHERE id=?", state, run); err != nil {
+		result, err := tx.Exec(`UPDATE runs SET state=? WHERE id=? AND (
+			(state='pending' AND ?='running') OR
+			(state='running' AND ?='paused') OR
+			(state='paused' AND ?='running') OR
+			(state IN ('pending','running','paused') AND ? IN ('completed','failed','cancelled','expired','interrupted'))
+		)`, state, run, state, state, state, state)
+		if err != nil {
 			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			return Conflict
 		}
 	} else {
 		node = execution.Node
@@ -172,6 +259,10 @@ func (s Store) Events(run string, after int64) ([]domain.ExecutionEvent, error) 
 	if err != nil {
 		return nil, err
 	}
+	return scanEvents(rows, run)
+}
+
+func scanEvents(rows *sql.Rows, run string) ([]domain.ExecutionEvent, error) {
 	defer rows.Close()
 	result := make([]domain.ExecutionEvent, 0)
 	for rows.Next() {
@@ -194,8 +285,24 @@ func (s Store) Results(run string) ([]domain.NodeExecution, error) {
 	return readJSONRows[domain.NodeExecution](rows)
 }
 
+type HistoryFilter struct {
+	State, From, To string
+	Offset, Limit   int
+}
+
 func (s Store) Runs(workflow string) ([]domain.Run, error) {
-	rows, err := s.Query("SELECT id,state,snapshot,created FROM runs WHERE workflow=? ORDER BY created DESC LIMIT 100", workflow)
+	return s.History(workflow, HistoryFilter{Limit: 100})
+}
+
+func (s Store) History(workflow string, filter HistoryFilter) ([]domain.Run, error) {
+	rows, err := s.Query(`
+		SELECT id,state,snapshot,created,debug,
+			COALESCE((SELECT MIN(at) FROM events WHERE run=runs.id AND node='' AND state='running'),''),
+			COALESCE((SELECT at FROM events WHERE run=runs.id AND node='' AND state=runs.state ORDER BY seq DESC LIMIT 1),'')
+		FROM runs WHERE workflow=?
+		AND (?='' OR state=?) AND (?='' OR created>=?) AND (?='' OR created<?)
+		ORDER BY created DESC,id DESC LIMIT ? OFFSET ?`,
+		workflow, filter.State, filter.State, filter.From, filter.From, filter.To, filter.To, filter.Limit, filter.Offset)
 	if err != nil {
 		return nil, err
 	}
@@ -204,20 +311,54 @@ func (s Store) Runs(workflow string) ([]domain.Run, error) {
 	for rows.Next() {
 		var run domain.Run
 		var snapshot []byte
-		var stamp string
-		if err := rows.Scan(&run.ID, &run.State, &snapshot, &stamp); err != nil {
+		var stamp, started, finished string
+		if err := rows.Scan(&run.ID, &run.State, &snapshot, &stamp, &run.Debug, &started, &finished); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(snapshot, &run.Version); err != nil {
 			return nil, err
 		}
 		run.Created, _ = time.Parse(time.RFC3339Nano, stamp)
+		if start, err := time.Parse(time.RFC3339Nano, started); err == nil {
+			run.Started = &start
+		}
+		if end, err := time.Parse(time.RFC3339Nano, finished); err == nil && !domain.Active(run.State) {
+			run.Finished = &end
+		}
 		result = append(result, run)
 	}
 	return result, rows.Err()
 }
 
+// PinEvents protects an open stream from automatic retention until its handler exits.
+func (s Store) PinEvents(run string) func() {
+	s.streams.mu.Lock()
+	s.streams.runs[run]++
+	s.streams.mu.Unlock()
+	return func() {
+		s.streams.mu.Lock()
+		s.streams.runs[run]--
+		if s.streams.runs[run] == 0 {
+			delete(s.streams.runs, run)
+		}
+		s.streams.mu.Unlock()
+	}
+}
+
 func (s Store) Prune(keep int) error {
-	_, err := s.Exec("DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE state NOT IN ('pending','running') ORDER BY created DESC LIMIT -1 OFFSET ?)", keep)
+	s.streams.mu.Lock()
+	defer s.streams.mu.Unlock()
+	query := `DELETE FROM runs WHERE id IN (
+		SELECT id FROM runs WHERE state NOT IN ('pending','running','paused')
+		ORDER BY created DESC,id DESC LIMIT -1 OFFSET ?
+	)`
+	arguments := []any{keep}
+	if total := len(s.streams.runs); total != 0 {
+		query += " AND id NOT IN (" + strings.Repeat("?,", total-1) + "?)"
+		for run := range s.streams.runs {
+			arguments = append(arguments, run)
+		}
+	}
+	_, err := s.Exec(query, arguments...)
 	return err
 }

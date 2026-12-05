@@ -8,10 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,18 +24,12 @@ import (
 	"flowlab/internal/storage"
 )
 
-type hook struct {
-	digest  [32]byte
-	version domain.WorkflowVersion
-}
-
 type Server struct {
 	store    storage.Store
 	queue    *scheduler.Scheduler
 	host     string
 	session  string
 	mu       sync.Mutex
-	hooks    map[string]hook
 	minute   int64
 	requests int
 	streams  chan struct{}
@@ -48,23 +42,34 @@ func token() string {
 }
 
 func New(store storage.Store, queue *scheduler.Scheduler, host string, frontend http.Handler) http.Handler {
-	s := &Server{store: store, queue: queue, host: host, session: token(), hooks: map[string]hook{}, streams: make(chan struct{}, 8)}
+	s := &Server{store: store, queue: queue, host: host, session: token(), streams: make(chan struct{}, streamLimit)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: "flowlab", Value: s.session, Path: "/api/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		respond(w, 200, map[string]string{"csrf": s.session})
 	})
+	mux.HandleFunc("GET /api/runtime", func(w http.ResponseWriter, r *http.Request) {
+		var memory runtime.MemStats
+		runtime.ReadMemStats(&memory)
+		active, queued := s.queue.Counts()
+		respond(w, 200, map[string]any{
+			"goroutines": runtime.NumGoroutine(), "heapBytes": memory.HeapAlloc,
+			"activeRuns": active, "queuedRuns": queued, "sseClients": len(s.streams),
+		})
+	})
 	mux.HandleFunc("GET /api/workflows", func(w http.ResponseWriter, r *http.Request) { data, err := s.store.Workflows(); result(w, data, err) })
 	mux.HandleFunc("POST /api/workflows", s.save)
+	mux.HandleFunc("GET /api/workflows/{id}/revisions", func(w http.ResponseWriter, r *http.Request) {
+		data, err := s.store.Revisions(r.PathValue("id"))
+		if err == nil && len(data) == 0 {
+			err = sql.ErrNoRows
+		}
+		result(w, data, err)
+	})
 	mux.HandleFunc("PUT /api/workflows/{id}", s.save)
 	mux.HandleFunc("DELETE /api/workflows/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		s.mu.Lock()
-		defer s.mu.Unlock()
 		_, err := s.store.Exec("DELETE FROM workflows WHERE id=?", id)
-		if err == nil {
-			delete(s.hooks, id)
-		}
 		result(w, map[string]bool{"deleted": err == nil}, err)
 	})
 	mux.HandleFunc("POST /api/validate", func(w http.ResponseWriter, r *http.Request) {
@@ -79,11 +84,31 @@ func New(store storage.Store, queue *scheduler.Scheduler, host string, frontend 
 		respond(w, 200, issues)
 	})
 	mux.HandleFunc("GET /api/workflows/{id}/runs", func(w http.ResponseWriter, r *http.Request) {
-		data, err := s.store.Runs(r.PathValue("id"))
+		params := r.URL.Query()
+		filter := storage.HistoryFilter{State: params.Get("state"), From: params.Get("from"), To: params.Get("to"), Limit: 100}
+		for key, target := range map[string]*int{"offset": &filter.Offset, "limit": &filter.Limit} {
+			if value := params.Get(key); value != "" {
+				number, err := strconv.Atoi(value)
+				if err != nil || number < 0 || number > 100 || (key == "limit" && number == 0) {
+					fail(w, 400, "Paginação inválida")
+					return
+				}
+				*target = number
+			}
+		}
+		for _, date := range []string{filter.From, filter.To} {
+			if date != "" {
+				if _, err := time.Parse(time.DateOnly, date); err != nil {
+					fail(w, 400, "Use datas no formato AAAA-MM-DD")
+					return
+				}
+			}
+		}
+		data, err := s.store.History(r.PathValue("id"), filter)
 		result(w, data, err)
 	})
 	mux.HandleFunc("DELETE /api/workflows/{id}/runs", func(w http.ResponseWriter, r *http.Request) {
-		_, err := s.store.Exec("DELETE FROM runs WHERE workflow=? AND state NOT IN ('pending','running')", r.PathValue("id"))
+		_, err := s.store.Exec("DELETE FROM runs WHERE workflow=? AND state NOT IN ('pending','running','paused')", r.PathValue("id"))
 		result(w, map[string]bool{"deleted": err == nil}, err)
 	})
 	mux.HandleFunc("POST /api/workflows/{id}/runs", func(w http.ResponseWriter, r *http.Request) {
@@ -96,7 +121,8 @@ func New(store storage.Store, queue *scheduler.Scheduler, host string, frontend 
 			result(w, nil, err)
 			return
 		}
-		s.start(w, domain.WorkflowVersion{Workflow: workflow}, input, "manual")
+		debugMode := r.URL.Query().Get("mode") == "debug"
+		s.start(w, domain.WorkflowVersion{Workflow: workflow}, input, "manual", debugMode)
 	})
 	mux.HandleFunc("POST /api/runs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		if !s.queue.Cancel(r.PathValue("id")) {
@@ -105,6 +131,13 @@ func New(store storage.Store, queue *scheduler.Scheduler, host string, frontend 
 		}
 		respond(w, 202, map[string]bool{"cancelled": true})
 	})
+	mux.HandleFunc("POST /api/runs/{id}/debug/{command}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.queue.Debug(r.PathValue("id"), r.PathValue("command")) {
+			fail(w, 409, "Comando indisponível no estado atual da sessão")
+			return
+		}
+		respond(w, 202, map[string]bool{"accepted": true})
+	})
 	mux.HandleFunc("GET /api/runs/{id}/results", func(w http.ResponseWriter, r *http.Request) {
 		data, err := s.store.Results(r.PathValue("id"))
 		result(w, data, err)
@@ -112,10 +145,8 @@ func New(store storage.Store, queue *scheduler.Scheduler, host string, frontend 
 	mux.HandleFunc("GET /api/runs/{id}/events", s.events)
 	mux.HandleFunc("POST /api/workflows/{id}/webhook", s.enableHook)
 	mux.HandleFunc("DELETE /api/workflows/{id}/webhook", func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		delete(s.hooks, r.PathValue("id"))
-		s.mu.Unlock()
-		respond(w, 200, map[string]bool{"enabled": false})
+		_, err := s.store.Exec("DELETE FROM webhooks WHERE workflow=?", r.PathValue("id"))
+		result(w, map[string]bool{"enabled": false}, err)
 	})
 	mux.HandleFunc("POST /webhooks/{id}", s.receiveHook)
 	mux.Handle("/api/", http.NotFoundHandler())
@@ -235,6 +266,7 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		workflow.ID = token()
 		workflow.Revision = 0
+		workflow.Archived = false
 	} else {
 		current, err := s.store.Workflow(workflow.ID)
 		if err != nil {
@@ -251,7 +283,11 @@ func (s *Server) save(w http.ResponseWriter, r *http.Request) {
 	result(w, workflow, err)
 }
 
-func (s *Server) start(w http.ResponseWriter, version domain.WorkflowVersion, input json.RawMessage, kind string) {
+func (s *Server) start(w http.ResponseWriter, version domain.WorkflowVersion, input json.RawMessage, kind string, debugMode bool) {
+	if version.Archived {
+		fail(w, 409, "Restaure o workflow arquivado para executá-lo")
+		return
+	}
 	if _, err := nodes.Decode(input); err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -262,7 +298,12 @@ func (s *Server) start(w http.ResponseWriter, version domain.WorkflowVersion, in
 		return
 	}
 	run := domain.Run{ID: token(), Version: version, State: "pending", Created: time.Now().UTC()}
-	err := s.queue.Submit(run, plan, input)
+	submit := s.queue.Submit
+	if debugMode {
+		submit = s.queue.SubmitDebug
+	}
+	run.Debug = debugMode
+	err := submit(run, plan, input)
 	if errors.Is(err, scheduler.Full) {
 		fail(w, 503, err.Error())
 		return
@@ -276,11 +317,13 @@ func (s *Server) start(w http.ResponseWriter, version domain.WorkflowVersion, in
 
 func (s *Server) enableHook(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	workflow, err := s.store.Workflow(id)
 	if err != nil {
 		result(w, nil, err)
+		return
+	}
+	if workflow.Archived {
+		fail(w, 409, "Restaure o workflow arquivado para ativar o webhook")
 		return
 	}
 	plan, issues := graph.Compile(workflow)
@@ -289,75 +332,28 @@ func (s *Server) enableHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := token()
-	s.hooks[id] = hook{digest: sha256.Sum256([]byte(secret)), version: domain.WorkflowVersion{Workflow: workflow}}
+	digest := sha256.Sum256([]byte(secret))
+	if err := s.store.EnableWebhook(workflow, digest); err != nil {
+		result(w, nil, err)
+		return
+	}
 	respond(w, 200, map[string]string{"token": secret, "path": "/webhooks/" + id})
 }
 
 func (s *Server) receiveHook(w http.ResponseWriter, r *http.Request) {
+	digest := sha256.Sum256([]byte(r.Header.Get("X-FlowLab-Token")))
+	version, expected, err := s.store.Webhook(r.PathValue("id"))
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && subtle.ConstantTimeCompare(expected, digest[:]) != 1) {
+		fail(w, 401, "Webhook indisponível ou token inválido")
+		return
+	}
+	if err != nil {
+		result(w, nil, err)
+		return
+	}
 	var input json.RawMessage
 	if !read(w, r, &input) {
 		return
 	}
-	digest := sha256.Sum256([]byte(r.Header.Get("X-FlowLab-Token")))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	h, ok := s.hooks[r.PathValue("id")]
-	if !ok || subtle.ConstantTimeCompare(h.digest[:], digest[:]) != 1 {
-		fail(w, 401, "Webhook indisponível ou token inválido")
-		return
-	}
-	s.start(w, h.version, input, "webhook")
-}
-
-func (s *Server) events(w http.ResponseWriter, r *http.Request) {
-	select {
-	case s.streams <- struct{}{}:
-		defer func() { <-s.streams }()
-	default:
-		fail(w, 503, "Limite de assinaturas atingido")
-		return
-	}
-	id := r.PathValue("id")
-	var state string
-	if err := s.store.QueryRow("SELECT state FROM runs WHERE id=?", id).Scan(&state); err != nil {
-		result(w, nil, err)
-		return
-	}
-	after, _ := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64)
-	if r.Header.Get("Last-Event-ID") == "" {
-		after, _ = strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	rc := http.NewResponseController(w)
-	ticker := time.NewTicker(300 * time.Millisecond)
-	defer ticker.Stop()
-	timer := time.NewTimer(30 * time.Second)
-	defer timer.Stop()
-	for {
-		events, err := s.store.Events(id, after)
-		if err != nil {
-			return
-		}
-		_ = rc.SetWriteDeadline(time.Now().Add(3 * time.Second))
-		for _, event := range events {
-			body, _ := json.Marshal(event)
-			if _, err = fmt.Fprintf(w, "id: %d\ndata: %s\n\n", event.Sequence, body); err != nil {
-				return
-			}
-			after = event.Sequence
-		}
-		if err := rc.Flush(); err != nil {
-			return
-		}
-		if len(events) == 100 {
-			continue
-		}
-		select {
-		case <-ticker.C:
-		case <-timer.C:
-			return
-		case <-r.Context().Done():
-			return
-		}
-	}
+	s.start(w, version, input, "webhook", false)
 }

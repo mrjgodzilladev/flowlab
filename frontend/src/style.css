@@ -105,8 +105,8 @@ summary { cursor:pointer;font-weight:650;margin-bottom:6px }
 .react-flow { --xy-background-pattern-dots-color-default:var(--dot);--xy-edge-stroke-default:var(--muted);--xy-controls-button-background-color-default:var(--panel);--xy-controls-button-color-default:var(--text);--xy-controls-button-border-color-default:var(--border);--xy-minimap-background-color-default:var(--panel);--xy-minimap-mask-background-color-default:var(--canvas) }
 .react-flow__minimap { border:1px solid var(--border);border-radius:5px;overflow:hidden }
 .react-flow__edge.travelled .react-flow__edge-path { stroke:var(--teal);stroke-width:2.5 }
-.console { min-height:0;border-top:1px solid var(--border);display:grid;grid-template-rows:39px minmax(0,1fr) }
-.console-bar { height:39px;color:var(--muted) }
+.console { min-height:0;border-top:1px solid var(--border);display:grid;grid-template-rows:auto minmax(0,1fr) }
+.console-bar { min-height:39px;height:auto;color:var(--muted) }
 .console-bar button { min-height:30px;border:0;background:transparent;border-radius:0;font-size:12px }
 .console-bar button[aria-pressed=true] { color:var(--text);border-bottom:2px solid var(--accent) }
 .console-body { overflow:auto;padding:7px 13px }
@@ -138,14 +138,33 @@ footer i { display:inline-block;width:6px;height:6px;border-radius:50%;backgroun
 }
 @media (max-width:460px) {
   #root { grid-template-rows:97px 44px minmax(0,1fr) 30px }
-  .top { flex-wrap:wrap;padding:7px 9px;gap:4px 9px }
+  .top { display:grid;grid-template-columns:minmax(0,1fr) auto;padding:7px 9px;gap:4px 7px }
   .brand { font-size:17px }
+  .picker { grid-column:2;grid-row:1;justify-self:end }
   .picker select { max-width:82px }
-  .head-actions { gap:5px }
-  .project { order:4;width:100%;border-left:0;padding:0 }
+  .head-actions { grid-column:2;grid-row:2;gap:4px }
+  .head-actions button { padding-inline:7px }
+  .project { grid-column:1;grid-row:2;min-width:0;width:100%;border-left:0;padding:0 }
+  .project small { display:none }
   .project input { width:100%;padding:0 6px }
   .workbench { height:calc(100dvh - 171px) }
   .center { grid-template-rows:47px minmax(180px,1fr) 146px }
   .react-flow__minimap { display:none }
 }
 @media (prefers-reduced-motion:reduce) { *,*::before,*::after { transition:none !important;animation:none !important;scroll-behavior:auto !important } }
+
+.workspace-options { display: grid; gap: 6px; }
+.workspace-options button { margin: 4px 4px 0 0; }
+.workspace-options label { display: block; }
+.workspace-options label.search { display: flex; }
+.console-bar { flex-wrap: wrap; }
+.history-controls, .data-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.history-controls { padding: 6px 8px; }
+.history-controls label { display: flex; align-items: center; gap: 4px; }
+.run-metrics { display: flex; flex-wrap: wrap; gap: 6px 20px; padding: 6px 10px; margin: 0; }
+.run-metrics div { display: grid; gap: 2px; }
+.run-metrics dt, .data-meta small { color: var(--muted); font-size: 11px; }
+.run-metrics dd { margin: 0; font-variant-numeric: tabular-nums; }
+.template-row { display: flex; align-items: center; gap: 4px; }
+.template-row .template { flex: 1; min-width: 0; }
+.template-preview { padding-inline: 6px; }
