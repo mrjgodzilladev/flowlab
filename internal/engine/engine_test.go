@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -101,11 +102,11 @@ func BenchmarkEngine(b *testing.B) {
 	for _, size := range []struct {
 		name  string
 		count int
-	}{{"small", 4}, {"medium", 30}, {"large", 100}} {
+	}{{"small", 4}, {"medium", 30}, {"large", 100}, {"nodes-10", 10}, {"nodes-50", 50}, {"nodes-200", 200}} {
 		b.Run(size.name, func(b *testing.B) {
 			w := domain.Workflow{Name: "benchmark", Schema: 1, Nodes: []domain.Node{{ID: "start", Type: "manual"}}}
 			for i := 1; i < size.count; i++ {
-				id := string(rune('a'+i%26)) + string(rune('0'+i/26))
+				id := fmt.Sprintf("node-%03d", i)
 				w.Edges = append(w.Edges, domain.Edge{Source: w.Nodes[len(w.Nodes)-1].ID, Target: id, Port: "out"})
 				w.Nodes = append(w.Nodes, domain.Node{ID: id, Type: "log"})
 			}

@@ -13,14 +13,24 @@ import (
 
 type Observer func(domain.NodeExecution)
 
+type Gate func(context.Context) error
+
 func Run(ctx context.Context, plan graph.Plan, input json.RawMessage, parallel int, observe Observer) string {
+	return RunControlled(ctx, plan, input, parallel, observe, nil)
+}
+
+func RunControlled(ctx context.Context, plan graph.Plan, input json.RawMessage, parallel int, observe Observer, gate Gate) string {
 	parallel = max(1, min(4, parallel))
+	if gate != nil {
+		parallel = 1
+	}
 	done := make(chan domain.NodeExecution, parallel)
 	results := make(map[string]domain.NodeExecution, len(plan.Nodes))
 	started := make(map[string]bool, len(plan.Nodes))
 	ready := make(map[string]time.Time, len(plan.Nodes))
 	active := 0
 	failed := false
+	dataBytes := 0
 	for len(results) < len(plan.Nodes) {
 		for _, id := range plan.Order {
 			if started[id] {
@@ -76,6 +86,11 @@ func Run(ctx context.Context, plan graph.Plan, input json.RawMessage, parallel i
 			if active == parallel {
 				continue
 			}
+			if gate != nil {
+				if err := gate(ctx); err != nil {
+					return contextState(err)
+				}
+			}
 			started[id] = true
 			active++
 			execution.Input = input
@@ -107,7 +122,12 @@ func Run(ctx context.Context, plan graph.Plan, input json.RawMessage, parallel i
 					execution.State = contextState(err)
 					execution.Error = err.Error()
 				} else {
-					execution.Output, execution.Port, execution.Log = output, port, log
+					if len(output) > domain.MaxPayload {
+						execution.State = "failed"
+						execution.Error = "Saída excede 256 KiB"
+					} else {
+						execution.Output, execution.Port, execution.Log = output, port, log
+					}
 				}
 				done <- execution
 			}(node, execution)
@@ -115,6 +135,13 @@ func Run(ctx context.Context, plan graph.Plan, input json.RawMessage, parallel i
 		if active > 0 {
 			execution := <-done
 			active--
+			dataBytes += len(execution.Input) + len(execution.Output)
+			if dataBytes > domain.MaxRunData {
+				dataBytes -= len(execution.Input) + len(execution.Output)
+				execution.Input, execution.Output = nil, nil
+				execution.State = "failed"
+				execution.Error = "Orçamento de dados da execução excedido (8 MiB)"
+			}
 			results[execution.Node] = execution
 			observe(execution)
 			failed = failed || execution.State == "failed" || execution.State == "expired"

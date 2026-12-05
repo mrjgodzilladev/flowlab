@@ -102,3 +102,67 @@ test('connect handles with the mouse',async({page})=>{
   await page.mouse.up()
   await expect(page.locator('.canvas-count')).toContainText('1 conexões')
 })
+
+test('debug, inspect, archive and reopen a workflow',async({page})=>{
+  await page.goto('/')
+  const workflows=page.getByText('Modelos de workflow',{exact:true})
+  await workflows.click()
+  await page.getByRole('button',{name:'Validação de formulário',exact:true}).click()
+  await page.getByRole('button',{name:'Depurar',exact:true}).click()
+  await expect(page.locator('.status')).toHaveText('Pausado')
+  await page.getByRole('button',{name:'Próximo bloco'}).click()
+  await expect(page.getByRole('button',{name:/Gatilho manual Concluído/}).first()).toBeVisible()
+  await expect(page.locator('.status')).toHaveText('Pausado')
+  await page.getByRole('button',{name:'Continuar',exact:true}).click()
+  await expect(page.locator('.status')).toHaveText('Concluído')
+  await page.getByRole('button',{name:/Validação Concluído/}).first().click()
+  await expect(page.getByText(/object · \d+ bytes JSON/).first()).toBeVisible()
+  await page.getByRole('button',{name:'Revisões',exact:true}).click()
+  await expect(page.getByRole('button',{name:/rev\. 1.*Validação de formulário/})).toBeVisible()
+  await page.getByText('Workflows',{exact:true}).click()
+  await page.getByRole('button',{name:'Arquivar workflow'}).click()
+  await expect(page.getByRole('button',{name:'Executar',exact:true})).toBeDisabled()
+  await page.getByLabel('Mostrar arquivados em Abrir').check()
+  await page.getByLabel('Abrir workflow').selectOption({label:'Validação de formulário'})
+  await page.getByRole('button',{name:'Restaurar workflow'}).click()
+  await expect(page.getByRole('button',{name:'Executar',exact:true})).toBeEnabled()
+})
+
+test('validate and converge a selected path in the studio',async({page})=>{
+  await page.goto('/')
+  await page.getByText('Modelos de workflow',{exact:true}).click()
+  await page.getByRole('button',{name:'Prévia de Conferência de pedidos',exact:true}).click()
+  await expect(page.getByText('Valida, seleciona um caminho e consolida o resultado.',{exact:true})).toBeVisible()
+  await page.getByRole('button',{name:'Conferência de pedidos',exact:true}).click()
+  await page.getByRole('button',{name:'Executar',exact:true}).click()
+  await expect(page.locator('.status')).toHaveText('Concluído')
+  await expect(page.getByRole('button',{name:/Constante JSON Ignorado/}).first()).toBeVisible()
+  await page.getByRole('button',{name:/Junção Concluído/}).first().click()
+  await expect(page.locator('.result pre').first()).toContainText('"id": "A-042"')
+  if(process.env.FLOWLAB_SCREENSHOTS){
+    await page.locator('.react-flow__controls-fitview').click()
+    await expect(page.locator('.graph-block').filter({hasText:'Junção'})).toBeInViewport()
+    await page.locator('.console-body').evaluate(element=>element.scrollTop=0)
+    await page.screenshot({path:'../docs/screenshots/studio-execution.png',animations:'disabled'})
+  }
+})
+
+test('import and interact with a 200-block workflow',async({page})=>{
+  await page.goto('/')
+  await expect(page.getByRole('button',{name:'Salvar',exact:true})).toBeEnabled()
+  const nodes=Array.from({length:200},(_,index)=>({
+    id:`node-${index}`,type:index===0?'manual':'result',config:{},
+    x:(index%10)*220,y:Math.floor(index/10)*86,
+  }))
+  const edges=nodes.slice(1).map(node=>({source:nodes[0].id,target:node.id,port:'out'}))
+  await page.locator('input[type=file]').setInputFiles({
+    name:'fixture-200.json',mimeType:'application/json',
+    buffer:Buffer.from(JSON.stringify({name:'Grafo fictício de 200 blocos',schema:1,nodes,edges})),
+  })
+  await expect(page.locator('.canvas-count')).toContainText('200 blocos')
+  await expect(page.locator('.graph-block')).toHaveCount(200)
+  await page.locator('.react-flow__controls-fitview').click()
+  await expect(page.locator('.graph-block').filter({hasText:'Gatilho manual'})).toBeInViewport()
+  await page.getByRole('button',{name:'Salvar',exact:true}).click()
+  await expect(page.locator('.save-state')).toHaveText('Salvo')
+})

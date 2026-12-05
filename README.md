@@ -1,4 +1,4 @@
-# FlowLab
+# FlowLab · Workflow Intelligence Studio
 
 Oficina local para criar, executar e depurar automações JSON. Monte um fluxo no canvas, forneça a entrada do gatilho e acompanhe cada bloco pelo console e pelo inspetor.
 
@@ -18,7 +18,18 @@ go env GOBIN GOPATH
 
 Para instalar ferramentas do sistema, use o gerenciador do CachyOS. O comando `sudo pacman -Syu --needed go base-devel nodejs npm chromium git` também atualiza o sistema. Instale o scanner Go com `go install golang.org/x/vuln/cmd/govulncheck@latest` e rode o executável pelo diretório indicado por `go env GOBIN` ou por `$(go env GOPATH)/bin` se `GOBIN` estiver vazio. No Fish, `fish_add_path ~/go/bin` inclui o caminho padrão.
 
-## Executar
+## Instalação Linux
+
+O ZIP Linux amd64 contém o binário e o frontend compilado. Valide o arquivo e execute a partir do diretório extraído.
+
+```bash
+sha256sum -c flowlab-v0.2.0-linux-amd64.sha256
+unzip flowlab-v0.2.0-linux-amd64.zip
+cd flowlab-v0.2.0
+./bin/flowlab
+```
+
+## Compilar e executar
 
 ```bash
 ./scripts/build.sh
@@ -28,6 +39,12 @@ Para instalar ferramentas do sistema, use o gerenciador do CachyOS. O comando `s
 Abra `http://127.0.0.1:8077`. O frontend compilado é servido pelo Go na mesma origem. Mantenha `bin/flowlab` e `frontend/dist` juntos ou indique onde o frontend foi instalado usando `-frontend`.
 
 A aplicação abre a triagem de pedidos quando o banco está vazio. Execute com `{"approved":true}` e depois com `{"approved":false}`. Clique num evento de bloco para inspecionar os dados. Em **Blocos e conexões**, selecione origem, porta e destino para criar conexões usando o teclado. Use Ctrl+S para salvar e Ctrl+Z ou Ctrl+Shift+Z para desfazer ou refazer fora dos campos de edição.
+
+## Workspace e debug
+
+No painel Workflows, busque por nome ou descrição, duplique ou arquive um fluxo salvo. O menu Abrir alterna entre ativos e arquivados. As abas Revisões e Histórico consultam versões salvas e execuções com filtros. O JSON de intercâmbio tem schema 1 e é validado pelo servidor.
+
+Clique em Depurar para iniciar uma execução pausada antes do primeiro bloco elegível. Próximo bloco executa um passo. Continuar retoma o fluxo e Pausar solicita uma pausa no próximo ponto seguro. O inspetor mostra prévias em JSON ou texto.
 
 ## Webhook
 
@@ -40,7 +57,7 @@ curl --fail-with-body "http://127.0.0.1:8077${FLOWLAB_WEBHOOK_PATH}" \
   --data '{"event":{"id":"E-01","action":"created"}}'
 ```
 
-O servidor aceita o evento com HTTP 202 e um ID de execução. Reativar o webhook gira seu token e associa o endpoint à revisão salva naquele momento. A configuração do webhook reside em memória e precisa ser reativada após reiniciar.
+O servidor aceita o evento com HTTP 202 e um ID de execução. Reativar o webhook gira seu token e associa o endpoint à revisão salva naquele momento. O token aparece na ativação. A configuração e o hash do token persistem após reiniciar. Arquivar, desativar ou excluir revoga o token.
 
 ## Dados e backup
 
@@ -69,7 +86,7 @@ npm --prefix frontend audit --audit-level=high
 CHROMIUM=/usr/bin/chromium ./scripts/e2e.sh
 ```
 
-Leia a [semântica do motor e dos blocos](docs/motor.md) e o [modelo de ameaças](SECURITY.md).
+Consulte o [motor](docs/motor.md), os [contratos de blocos](docs/blocos.md), o [relatório FL-01](docs/FL-01.md) e o [modelo de ameaças](SECURITY.md).
 
 ## Capturas
 
